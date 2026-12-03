@@ -69,8 +69,8 @@ function getSuggestedQuestions(
     case 'productos':
       return [
         'Top 5 productos por facturación neta y margen %',
-        '¿Qué productos tienen mayor volumen de unidades vendidas?',
-        '¿Qué referencias tienen el margen % más bajo?',
+        'Consulta el catálogo SomosFruta de analisis_nuevo (ofertas y suscripción 5%)',
+        '¿Qué productos tienen observaciones de calidad en dim_catalogo_somosfruta_nuevo?',
       ];
     case 'canales':
       return [
@@ -81,16 +81,16 @@ function getSuggestedQuestions(
     case 'calidad':
       return [
         'Resumen de incidencias de calidad de datos y excluidos KPI',
-        '¿Cuántos registros anulados, de prueba o duplicados existen?',
+        'Estado real de analisis_nuevo y observaciones de calidad SomosFruta',
         'Distribución de registros por estado normalizado',
       ];
     case 'dashboard':
     default:
       return [
         `Dame el resumen ejecutivo de KPIs actuales${scopeNote}`,
+        'Estado de analisis_nuevo (catálogo SomosFruta, fact_ventas y ventas_integradas_con_nuevo)',
         'Compara ERP vs. SHOP en margen % y ticket medio',
-        'Top 5 productos por margen bruto y recomendaciones',
-        '¿Cuál es el estado de calidad de datos de la vista?',
+        'Top 5 productos por margen bruto y catálogo SomosFruta',
       ];
   }
 }
@@ -393,7 +393,8 @@ export const BiAssistantWidget: React.FC<BiAssistantWidgetProps> = ({
                 <span className="font-mono-tabular">
                   {config.datasetId}.{config.viewName}
                 </span>{' '}
-                ({config.location}) usando modelos gratuitos{' '}
+                y <span className="font-mono-tabular">analisis_nuevo</span> ({config.location})
+                usando modelos gratuitos{' '}
                 <span className="font-mono-tabular">Flash / Flash-Lite</span> sobre agregados
                 controlados, sin SQL libre ni envío de datos personales.
               </p>

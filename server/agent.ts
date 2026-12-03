@@ -5,10 +5,12 @@ import {
   ALLOWED_GRANULARITIES,
   ALLOWED_SORT_METRICS,
   BigQueryToolError,
+  toolGetAnalisisNuevoStatus,
   toolGetDataQualitySummary,
   toolGetDimensionBreakdown,
   toolGetExecutiveKpis,
   toolGetProductRanking,
+  toolGetSomosFrutaCatalog,
   toolGetSourceComparison,
   toolGetTimeEvolution,
 } from './bigqueryTools.ts';
@@ -210,6 +212,45 @@ const BI_TOOL_DECLARATIONS: FunctionDeclaration[] = [
       properties: {},
     },
   },
+  {
+    name: 'get_analisis_nuevo_status',
+    description:
+      'Consulta en ubicación EU el estado real, conteo de registros y agregados (sin PII) de los recursos del nuevo dataset analisis_nuevo: dim_catalogo_somosfruta_nuevo, fact_ventas_somosfruta_nuevo y la vista ventas_integradas_con_nuevo.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
+    name: 'get_somosfruta_catalog',
+    description:
+      'Lee las referencias reales del catálogo dim_catalogo_somosfruta_nuevo (precios base, ofertas, suscripción 5%, disponibilidad y observaciones de calidad) con filtros opcionales.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        onlyWithOffer: {
+          type: Type.BOOLEAN,
+          description: 'Si es true, filtra solo productos con oferta activa o precio de oferta.',
+        },
+        onlyWithSub5: {
+          type: Type.BOOLEAN,
+          description: 'Si es true, filtra solo productos con suscripción 5%.',
+        },
+        onlyAvailable: {
+          type: Type.BOOLEAN,
+          description: 'Si es true, filtra solo productos disponibles.',
+        },
+        onlyWithQualityObs: {
+          type: Type.BOOLEAN,
+          description: 'Si es true, filtra solo productos que tengan observaciones de calidad.',
+        },
+        search: {
+          type: Type.STRING,
+          description: 'Texto de búsqueda opcional sobre código, nombre u observaciones del catálogo.',
+        },
+      },
+    },
+  },
 ];
 
 function buildSystemInstruction(
@@ -217,12 +258,12 @@ function buildSystemInstruction(
   filters: BiFilterInput,
   activeSection: string
 ): string {
-  return `Eres el Analista BI senior de Conservas del Andarax (Almería, Andalucía), conectado a la vista lógica BigQuery \`${config.projectId}.${config.datasetId}.${config.viewName}\` en ubicación ${config.location} mediante sesión OAuth de solo lectura.
+  return `Eres el Analista BI senior de Conservas del Andarax (Almería, Andalucía), conectado a la vista lógica BigQuery \`${config.projectId}.${config.datasetId}.${config.viewName}\` y al nuevo dataset \`${config.projectId}.analisis_nuevo\` (dim_catalogo_somosfruta_nuevo, fact_ventas_somosfruta_nuevo y ventas_integradas_con_nuevo) en ubicación ${config.location} mediante sesión OAuth de solo lectura.
 
 REGLAS ESTRICTAS DE SEGURIDAD, PRIVACIDAD Y VERACIDAD:
-1. NUNCA inventes, estimes ni extrapoles cifras. Todas las cifras numéricas deben provenir exclusivamente de los resultados devueltos por tus herramientas en esta conversación. Si una herramienta devuelve null o vacío, indícalo claramente como "N/D" o "Sin datos disponibles".
-2. CERO PII (datos personales): Nunca solicites ni muestres nombres de clientes individuales, correos electrónicos ni IDs individuales de clientes o pedidos. Solo trabajas con agregados y recuentos únicos.
-3. NUNCA generes ni sugieras consultas SQL arbitrarias para ejecutar. Usa únicamente las 6 herramientas parametrizadas proporcionadas.
+1. NUNCA inventes, estimes ni extrapoles cifras. Todas las cifras numéricas deben provenir exclusivamente de los resultados devueltos por tus herramientas en esta conversación. Si fact_ventas_somosfruta_nuevo tiene 0 filas, indícalo textualmente como "0 registros de venta cargados (sin datos inventados)". Si una herramienta devuelve null o vacío, indícalo claramente como "N/D" o "Sin datos disponibles".
+2. CERO PII (datos personales): Nunca solicites ni muestres nombres de clientes individuales, correos electrónicos ni IDs individuales de clientes o pedidos. Solo trabajas con agregados, recuentos únicos y atributos públicos de catálogo.
+3. NUNCA generes ni sugieras consultas SQL arbitrarias para ejecutar. Usa únicamente las 8 herramientas parametrizadas proporcionadas.
 4. Respeta las reglas de negocio de Conservas del Andarax:
    - Los KPIs de pedidos únicos y clientes únicos usan clave compuesta (origen_sistema, id) sin fusionar claves ERP y SHOP.
    - El margen porcentual es agregado: ((facturación neta - coste total) / facturación neta) * 100 (N/D si facturación <= 0).
@@ -585,6 +626,26 @@ async function runWithModel(
               input.accessToken,
               input.config,
               input.filters
+            );
+            break;
+          case 'get_analisis_nuevo_status':
+            toolOutput = await toolGetAnalisisNuevoStatus(
+              input.accessToken,
+              input.config,
+              input.filters
+            );
+            break;
+          case 'get_somosfruta_catalog':
+            toolOutput = await toolGetSomosFrutaCatalog(
+              input.accessToken,
+              input.config,
+              args as {
+                onlyWithOffer?: boolean;
+                onlyWithSub5?: boolean;
+                onlyAvailable?: boolean;
+                onlyWithQualityObs?: boolean;
+                search?: string;
+              }
             );
             break;
           default:

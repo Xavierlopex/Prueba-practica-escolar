@@ -773,3 +773,527 @@ export async function toolGetDataQualitySummary(
     })),
   };
 }
+
+const ANALISIS_NUEVO_DATASET = 'analisis_nuevo';
+const PII_FIELD_RE =
+  /(email|correo|nombre_cliente|id_cliente|telefono|phone|dni|nif|cif|direccion|address)/i;
+
+type NuevoTableId =
+  | 'dim_catalogo_somosfruta_nuevo'
+  | 'fact_ventas_somosfruta_nuevo'
+  | 'ventas_integradas_con_nuevo';
+
+interface BqTableMetaResult {
+  tableId: NuevoTableId;
+  exists: boolean;
+  tableType: string;
+  location: string | null;
+  columns: string[];
+  error: string | null;
+  errorCode?: string;
+}
+
+async function fetchNuevoTableMeta(
+  accessToken: string,
+  projectId: string,
+  tableId: NuevoTableId
+): Promise<BqTableMetaResult> {
+  try {
+    const res = await fetch(
+      `${BIGQUERY_API_BASE}/projects/${encodeURIComponent(projectId)}/datasets/${encodeURIComponent(
+        ANALISIS_NUEVO_DATASET
+      )}/tables/${encodeURIComponent(tableId)}`,
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    const json = (await res.json()) as {
+      type?: string;
+      location?: string;
+      schema?: { fields?: Array<{ name: string }> };
+      error?: { code?: number; status?: string; message?: string };
+    };
+
+    if (!res.ok || json.error) {
+      return {
+        tableId,
+        exists: false,
+        tableType: 'UNKNOWN',
+        location: null,
+        columns: [],
+        error: json.error?.message || `HTTP ${res.status}`,
+        errorCode:
+          res.status === 404
+            ? 'BIGQUERY_VIEW_NOT_FOUND'
+            : res.status === 401
+              ? 'BIGQUERY_AUTH_ERROR'
+              : 'BIGQUERY_QUERY_ERROR',
+      };
+    }
+
+    return {
+      tableId,
+      exists: true,
+      tableType: json.type ?? 'UNKNOWN',
+      location: json.location ?? 'EU',
+      columns: (json.schema?.fields ?? []).map((f) => f.name),
+      error: null,
+    };
+  } catch (err: unknown) {
+    return {
+      tableId,
+      exists: false,
+      tableType: 'UNKNOWN',
+      location: null,
+      columns: [],
+      error: err instanceof Error ? err.message : 'Error de red consultando metadatos',
+      errorCode: 'NETWORK_ERROR',
+    };
+  }
+}
+
+function buildDynamicWhereForNuevo(
+  columns: string[],
+  filters: BiFilterInput
+): { whereSql: string; params: BqQueryParameter[] } {
+  const colsLower = new Set(columns.map((c) => c.toLowerCase()));
+  const clauses: string[] = ['1 = 1'];
+  const params: BqQueryParameter[] = [];
+
+  if (colsLower.has('es_registro_valido_kpi')) {
+    if (filters.validityMode === 'valid_only') {
+      clauses.push('es_registro_valido_kpi = TRUE');
+    } else if (filters.validityMode === 'excluded_only') {
+      clauses.push('es_registro_valido_kpi = FALSE');
+    }
+  }
+
+  if (colsLower.has('origen_sistema') && (filters.system === 'ERP' || filters.system === 'SHOP')) {
+    clauses.push('origen_sistema = @nuevoSystem');
+    params.push({
+      name: 'nuevoSystem',
+      parameterType: { type: 'STRING' },
+      parameterValue: { value: filters.system },
+    });
+  }
+
+  if (colsLower.has('fecha_operacion')) {
+    if (filters.dateFrom && VALID_DATE_RE.test(filters.dateFrom)) {
+      clauses.push('fecha_operacion >= DATE(@nuevoDateFrom)');
+      params.push({
+        name: 'nuevoDateFrom',
+        parameterType: { type: 'STRING' },
+        parameterValue: { value: filters.dateFrom },
+      });
+    }
+    if (filters.dateTo && VALID_DATE_RE.test(filters.dateTo)) {
+      clauses.push('fecha_operacion <= DATE(@nuevoDateTo)');
+      params.push({
+        name: 'nuevoDateTo',
+        parameterType: { type: 'STRING' },
+        parameterValue: { value: filters.dateTo },
+      });
+    }
+  }
+
+  if (colsLower.has('canal_comercial') && filters.channel && filters.channel !== 'ALL') {
+    clauses.push(
+      "COALESCE(NULLIF(TRIM(canal_comercial), ''), 'Sin especificar (NULL)') = @nuevoChannel"
+    );
+    params.push({
+      name: 'nuevoChannel',
+      parameterType: { type: 'STRING' },
+      parameterValue: { value: filters.channel },
+    });
+  }
+
+  if (colsLower.has('pais') && filters.country && filters.country !== 'ALL') {
+    clauses.push("COALESCE(NULLIF(TRIM(pais), ''), 'Sin especificar (NULL)') = @nuevoCountry");
+    params.push({
+      name: 'nuevoCountry',
+      parameterType: { type: 'STRING' },
+      parameterValue: { value: filters.country },
+    });
+  }
+
+  return { whereSql: clauses.join(' AND '), params };
+}
+
+export async function toolGetAnalisisNuevoStatus(
+  accessToken: string,
+  config: BigQueryConfigInput,
+  filters: BiFilterInput
+) {
+  const baseTarget = validateAndFormatTarget({
+    ...config,
+    datasetId: ANALISIS_NUEVO_DATASET,
+    viewName: 'dim_catalogo_somosfruta_nuevo',
+  });
+
+  const [catMeta, factMeta, intMeta] = await Promise.all([
+    fetchNuevoTableMeta(accessToken, baseTarget.projectId, 'dim_catalogo_somosfruta_nuevo'),
+    fetchNuevoTableMeta(accessToken, baseTarget.projectId, 'fact_ventas_somosfruta_nuevo'),
+    fetchNuevoTableMeta(accessToken, baseTarget.projectId, 'ventas_integradas_con_nuevo'),
+  ]);
+
+  const queryCfg = (tableId: NuevoTableId, loc: string | null): BigQueryConfigInput => ({
+    projectId: baseTarget.projectId,
+    datasetId: ANALISIS_NUEVO_DATASET,
+    viewName: tableId,
+    location: loc || baseTarget.location,
+  });
+
+  // 1) Catálogo count
+  let catalogCount = 0;
+  if (catMeta.exists) {
+    const cfg = queryCfg('dim_catalogo_somosfruta_nuevo', catMeta.location);
+    const res = await runParameterizedQuery(
+      accessToken,
+      cfg,
+      `SELECT COUNT(*) AS total_registros FROM \`${baseTarget.projectId}.${ANALISIS_NUEVO_DATASET}.dim_catalogo_somosfruta_nuevo\``,
+      []
+    );
+    catalogCount = parseIntVal(res.rows[0]?.total_registros);
+  }
+
+  // 2) fact_ventas_somosfruta_nuevo
+  let factCount = 0;
+  let factSummary: Record<string, unknown> | null = null;
+  if (factMeta.exists) {
+    const cfg = queryCfg('fact_ventas_somosfruta_nuevo', factMeta.location);
+    const cntRes = await runParameterizedQuery(
+      accessToken,
+      cfg,
+      `SELECT COUNT(*) AS total_registros FROM \`${baseTarget.projectId}.${ANALISIS_NUEVO_DATASET}.fact_ventas_somosfruta_nuevo\``,
+      []
+    );
+    factCount = parseIntVal(cntRes.rows[0]?.total_registros);
+
+    if (factCount > 0) {
+      const colsLower = new Set(factMeta.columns.map((c) => c.toLowerCase()));
+      const { whereSql, params } = buildDynamicWhereForNuevo(factMeta.columns, filters);
+      const aggSql = `
+        SELECT
+          COUNT(*) AS registros_filtrados,
+          ${colsLower.has('unidades') ? 'COALESCE(SUM(unidades), 0)' : 'NULL'} AS unidades,
+          ${colsLower.has('importe_neto') ? 'COALESCE(SUM(importe_neto), 0)' : 'NULL'} AS facturacion_neta,
+          ${colsLower.has('coste_total') ? 'COALESCE(SUM(coste_total), 0)' : 'NULL'} AS coste_total,
+          ${colsLower.has('margen_bruto') ? 'COALESCE(SUM(margen_bruto), 0)' : 'NULL'} AS margen_bruto
+        FROM \`${baseTarget.projectId}.${ANALISIS_NUEVO_DATASET}.fact_ventas_somosfruta_nuevo\`
+        WHERE ${whereSql}
+      `;
+      const aggRes = await runParameterizedQuery(accessToken, cfg, aggSql, params);
+      factSummary = aggRes.rows[0] ?? null;
+    }
+  }
+
+  // 3) ventas_integradas_con_nuevo
+  let intTotalCount = 0;
+  let intFilteredSummary: Record<string, unknown> | null = null;
+  let intSources: Array<Record<string, unknown>> = [];
+  if (intMeta.exists) {
+    const cfg = queryCfg('ventas_integradas_con_nuevo', intMeta.location);
+    const cntRes = await runParameterizedQuery(
+      accessToken,
+      cfg,
+      `SELECT COUNT(*) AS total_registros FROM \`${baseTarget.projectId}.${ANALISIS_NUEVO_DATASET}.ventas_integradas_con_nuevo\``,
+      []
+    );
+    intTotalCount = parseIntVal(cntRes.rows[0]?.total_registros);
+
+    if (intTotalCount > 0) {
+      const colsLower = new Set(intMeta.columns.map((c) => c.toLowerCase()));
+      const { whereSql, params } = buildDynamicWhereForNuevo(intMeta.columns, filters);
+      const aggSql = `
+        SELECT
+          COUNT(*) AS registros_filtrados,
+          ${colsLower.has('unidades') ? 'COALESCE(SUM(unidades), 0)' : 'NULL'} AS unidades,
+          ${colsLower.has('importe_neto') ? 'COALESCE(SUM(importe_neto), 0)' : 'NULL'} AS facturacion_neta,
+          ${colsLower.has('coste_total') ? 'COALESCE(SUM(coste_total), 0)' : 'NULL'} AS coste_total,
+          ${
+            colsLower.has('margen_bruto')
+              ? 'COALESCE(SUM(margen_bruto), 0)'
+              : colsLower.has('importe_neto') && colsLower.has('coste_total')
+                ? 'COALESCE(SUM(importe_neto), 0) - COALESCE(SUM(coste_total), 0)'
+                : 'NULL'
+          } AS margen_bruto
+        FROM \`${baseTarget.projectId}.${ANALISIS_NUEVO_DATASET}.ventas_integradas_con_nuevo\`
+        WHERE ${whereSql}
+      `;
+      const aggRes = await runParameterizedQuery(accessToken, cfg, aggSql, params);
+      const r = aggRes.rows[0];
+      if (r) {
+        intFilteredSummary = {
+          registros_filtrados: parseIntVal(r.registros_filtrados),
+          unidades: r.unidades !== null ? parseNum(r.unidades) : null,
+          facturacion_neta: r.facturacion_neta !== null ? parseNum(r.facturacion_neta) : null,
+          coste_total: r.coste_total !== null ? parseNum(r.coste_total) : null,
+          margen_bruto: r.margen_bruto !== null ? parseNum(r.margen_bruto) : null,
+        };
+      }
+
+      if (colsLower.has('origen_sistema')) {
+        const srcSql = `
+          SELECT
+            COALESCE(NULLIF(TRIM(CAST(origen_sistema AS STRING)), ''), 'DESCONOCIDO') AS origen_sistema,
+            COUNT(*) AS registros,
+            ${colsLower.has('unidades') ? 'COALESCE(SUM(unidades), 0)' : 'NULL'} AS unidades,
+            ${colsLower.has('importe_neto') ? 'COALESCE(SUM(importe_neto), 0)' : 'NULL'} AS facturacion_neta,
+            ${colsLower.has('coste_total') ? 'COALESCE(SUM(coste_total), 0)' : 'NULL'} AS coste_total
+          FROM \`${baseTarget.projectId}.${ANALISIS_NUEVO_DATASET}.ventas_integradas_con_nuevo\`
+          WHERE ${whereSql}
+          GROUP BY origen_sistema
+          ORDER BY registros DESC
+          LIMIT 15
+        `;
+        const srcRes = await runParameterizedQuery(accessToken, cfg, srcSql, params);
+        intSources = srcRes.rows.map((s) => {
+          const rev = s.facturacion_neta !== null ? parseNum(s.facturacion_neta) : null;
+          const cost = s.coste_total !== null ? parseNum(s.coste_total) : null;
+          return {
+            origen_sistema: parseStr(s.origen_sistema, 'DESCONOCIDO'),
+            registros: parseIntVal(s.registros),
+            unidades: s.unidades !== null ? parseNum(s.unidades) : null,
+            facturacion_neta: rev,
+            coste_total: cost,
+            margen_bruto: rev !== null && cost !== null ? Number((rev - cost).toFixed(2)) : null,
+          };
+        });
+      }
+    }
+  }
+
+  return {
+    proyecto: baseTarget.projectId,
+    dataset: ANALISIS_NUEVO_DATASET,
+    ubicacion: baseTarget.location,
+    recursos: {
+      dim_catalogo_somosfruta_nuevo: {
+        existe: catMeta.exists,
+        tipo: catMeta.tableType,
+        ubicacion: catMeta.location,
+        total_productos: catalogCount,
+        columnas: catMeta.columns.filter((c) => !PII_FIELD_RE.test(c)),
+        error: catMeta.error,
+      },
+      fact_ventas_somosfruta_nuevo: {
+        existe: factMeta.exists,
+        tipo: factMeta.tableType,
+        ubicacion: factMeta.location,
+        total_registros: factCount,
+        estado:
+          !factMeta.exists
+            ? `No disponible (${factMeta.error})`
+            : factCount === 0
+              ? '0 registros de venta cargados (sin datos inventados)'
+              : `${factCount} registros reales cargados`,
+        resumen_filtrado: factSummary,
+        error: factMeta.error,
+      },
+      ventas_integradas_con_nuevo: {
+        existe: intMeta.exists,
+        tipo: intMeta.tableType,
+        ubicacion: intMeta.location,
+        total_registros: intTotalCount,
+        resumen_filtrado: intFilteredSummary,
+        desglose_por_fuente: intSources,
+        error: intMeta.error,
+      },
+    },
+  };
+}
+
+function normalizeServerKey(name: string): string {
+  return name
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9_]+/g, '_');
+}
+
+function pickCatalogCol(
+  row: Record<string, unknown>,
+  candidates: string[]
+): unknown {
+  const entries = Object.entries(row);
+  for (const c of candidates) {
+    const exact = entries.find(([k]) => normalizeServerKey(k) === c);
+    if (exact && exact[1] !== null && exact[1] !== '') return exact[1];
+  }
+  for (const c of candidates) {
+    const partial = entries.find(
+      ([k, v]) => normalizeServerKey(k).includes(c) && v !== null && v !== ''
+    );
+    if (partial) return partial[1];
+  }
+  return null;
+}
+
+export async function toolGetSomosFrutaCatalog(
+  accessToken: string,
+  config: BigQueryConfigInput,
+  args: {
+    onlyWithOffer?: boolean;
+    onlyWithSub5?: boolean;
+    onlyAvailable?: boolean;
+    onlyWithQualityObs?: boolean;
+    search?: string;
+  }
+) {
+  const target = validateAndFormatTarget({
+    ...config,
+    datasetId: ANALISIS_NUEVO_DATASET,
+    viewName: 'dim_catalogo_somosfruta_nuevo',
+  });
+
+  const sql = `
+    SELECT *
+    FROM \`${target.projectId}.${ANALISIS_NUEVO_DATASET}.dim_catalogo_somosfruta_nuevo\`
+    LIMIT 100
+  `;
+
+  const res = await runParameterizedQuery(accessToken, target, sql, []);
+
+  const mapped = res.rows.map((rawRow, idx) => {
+    const safeRaw: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rawRow)) {
+      if (!PII_FIELD_RE.test(k)) {
+        safeRaw[k] = v;
+      }
+    }
+
+    const codigo = pickCatalogCol(safeRaw, [
+      'codigo_producto_comun',
+      'codigo_producto',
+      'codigo_sku',
+      'sku',
+      'id_producto',
+      'codigo',
+      'referencia',
+    ]);
+    const nombre = pickCatalogCol(safeRaw, [
+      'nombre_producto',
+      'producto',
+      'nombre',
+      'titulo',
+      'descripcion_corta',
+      'descripcion',
+    ]);
+    const precioBaseRaw = pickCatalogCol(safeRaw, [
+      'precio_base',
+      'precio_habitual',
+      'precio_tarifa',
+      'precio_pvp',
+      'pvp',
+      'precio_unitario',
+      'precio_normal',
+      'precio',
+    ]);
+    const precioOfertaRaw = pickCatalogCol(safeRaw, [
+      'precio_oferta',
+      'precio_promocion',
+      'precio_promocional',
+      'precio_rebajado',
+      'precio_descuento',
+      'oferta_precio',
+    ]);
+    const tieneOfertaRaw = pickCatalogCol(safeRaw, [
+      'tiene_oferta',
+      'en_oferta',
+      'oferta_activa',
+      'es_oferta',
+      'oferta',
+      'promocion',
+    ]);
+    const precioSubRaw = pickCatalogCol(safeRaw, [
+      'precio_suscripcion_5',
+      'precio_suscripcion',
+      'precio_sub_5',
+      'suscripcion_precio',
+    ]);
+    const subFlagRaw = pickCatalogCol(safeRaw, [
+      'suscripcion_5',
+      'tiene_suscripcion_5',
+      'admite_suscripcion_5',
+      'suscripcion',
+      'descuento_suscripcion',
+    ]);
+    const disponibilidadRaw = pickCatalogCol(safeRaw, [
+      'disponibilidad',
+      'estado_disponibilidad',
+      'stock_estado',
+      'disponible',
+      'en_stock',
+      'stock',
+    ]);
+    const calidadRaw = pickCatalogCol(safeRaw, [
+      'observaciones_calidad',
+      'observaciones',
+      'nota_calidad',
+      'notas_calidad',
+      'calidad',
+      'incidencia',
+      'notas',
+      'comentarios',
+    ]);
+
+    const precioBase = parseNullableNum(precioBaseRaw);
+    const precioOferta = parseNullableNum(precioOfertaRaw);
+    const precioSub5 = parseNullableNum(precioSubRaw);
+    const hasOffer =
+      tieneOfertaRaw === true ||
+      String(tieneOfertaRaw ?? '').toLowerCase() === 'true' ||
+      String(tieneOfertaRaw ?? '').toLowerCase() === 'si' ||
+      precioOferta !== null;
+    const hasSub5 =
+      subFlagRaw === true ||
+      String(subFlagRaw ?? '').toLowerCase() === 'true' ||
+      String(subFlagRaw ?? '').toLowerCase() === 'si' ||
+      precioSub5 !== null;
+    const availLow = String(disponibilidadRaw ?? '').trim().toLowerCase();
+    const isAvailable =
+      disponibilidadRaw === true ||
+      ['true', '1', 'si', 'sí', 'yes', 'disponible', 'activo', 'en_stock'].includes(availLow);
+
+    return {
+      indice: idx + 1,
+      codigo: codigo !== null ? String(codigo) : null,
+      nombre: nombre !== null ? String(nombre) : `Producto #${idx + 1}`,
+      precio_base: precioBase,
+      precio_oferta: precioOferta,
+      tiene_oferta: hasOffer,
+      precio_suscripcion_5: precioSub5,
+      tiene_suscripcion_5: hasSub5,
+      disponibilidad: disponibilidadRaw !== null ? String(disponibilidadRaw) : null,
+      disponible: isAvailable,
+      observaciones_calidad: calidadRaw !== null ? String(calidadRaw) : null,
+      atributos_originales: safeRaw,
+    };
+  });
+
+  const searchLower = String(args.search ?? '').trim().toLowerCase();
+  const filtered = mapped.filter((item) => {
+    if (args.onlyWithOffer && !item.tiene_oferta) return false;
+    if (args.onlyWithSub5 && !item.tiene_suscripcion_5) return false;
+    if (args.onlyAvailable && !item.disponible) return false;
+    if (args.onlyWithQualityObs && !item.observaciones_calidad) return false;
+    if (searchLower) {
+      const hay = JSON.stringify(item).toLowerCase();
+      if (!hay.includes(searchLower)) return false;
+    }
+    return true;
+  });
+
+  return {
+    tabla: `${target.projectId}.${ANALISIS_NUEVO_DATASET}.dim_catalogo_somosfruta_nuevo`,
+    ubicacion: target.location,
+    total_catalogo: mapped.length,
+    resumen: {
+      con_oferta: mapped.filter((m) => m.tiene_oferta).length,
+      con_suscripcion_5: mapped.filter((m) => m.tiene_suscripcion_5).length,
+      disponibles: mapped.filter((m) => m.disponible).length,
+      con_observaciones_calidad: mapped.filter((m) => Boolean(m.observaciones_calidad)).length,
+    },
+    coincidentes: filtered.length,
+    productos: filtered.slice(0, 25),
+  };
+}
+

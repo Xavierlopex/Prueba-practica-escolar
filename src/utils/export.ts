@@ -1,5 +1,9 @@
 import * as XLSX from 'xlsx';
 import { VentaIntegradaRow } from '../types/bigquery';
+import {
+  NuevoSourceBreakdownRow,
+  SomosFrutaCatalogProduct,
+} from '../types/analisisNuevo';
 import { CoherenceAuditRow, evaluateRowCoherence } from './analytics';
 
 export interface ExportColumn<T> {
@@ -53,12 +57,13 @@ export function exportToCsv<T>(
   URL.revokeObjectURL(url);
 }
 
-export function exportToXlsx<T>(
-  rows: T[],
-  columns: ExportColumn<T>[],
-  filenamePrefix: string,
-  sheetName = 'Datos'
-): void {
+export interface ExportSheet<T = any> {
+  sheetName: string;
+  rows: T[];
+  columns: ExportColumn<T>[];
+}
+
+function buildStyledSheet<T>(rows: T[], columns: ExportColumn<T>[]): XLSX.WorkSheet {
   const headers = columns.map((c) => c.header);
   const aoa: Array<Array<string | number | boolean | Date | null>> = [headers];
 
@@ -80,7 +85,6 @@ export function exportToXlsx<T>(
 
   const ws = XLSX.utils.aoa_to_sheet(aoa, { cellDates: true });
 
-  // Apply explicit Excel number/date formats
   const range = XLSX.utils.decode_range(ws['!ref'] || 'A1');
   for (let r = 1; r <= range.e.r; r++) {
     for (let c = 0; c < columns.length; c++) {
@@ -107,15 +111,45 @@ export function exportToXlsx<T>(
     }
   }
 
-  // Reasonable column widths
   ws['!cols'] = columns.map((col) => ({
-    wch: Math.max(14, Math.min(38, col.header.length + 6)),
+    wch: Math.max(14, Math.min(40, col.header.length + 6)),
   }));
 
+  return ws;
+}
+
+export function exportMultiSheetXlsx(
+  sheets: ExportSheet[],
+  filenamePrefix: string
+): void {
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, sheetName.slice(0, 31));
+  const usedNames = new Set<string>();
+
+  for (const sheet of sheets) {
+    let baseName = sheet.sheetName.replace(/[\\/?*[\]:]/g, '_').slice(0, 31) || 'Hoja';
+    let finalName = baseName;
+    let suffix = 2;
+    while (usedNames.has(finalName)) {
+      const tag = `_${suffix}`;
+      finalName = `${baseName.slice(0, 31 - tag.length)}${tag}`;
+      suffix += 1;
+    }
+    usedNames.add(finalName);
+    const ws = buildStyledSheet(sheet.rows, sheet.columns);
+    XLSX.utils.book_append_sheet(wb, ws, finalName);
+  }
+
   const stamp = new Date().toISOString().slice(0, 10);
   XLSX.writeFile(wb, `${sanitizeFilename(filenamePrefix)}_${stamp}.xlsx`);
+}
+
+export function exportToXlsx<T>(
+  rows: T[],
+  columns: ExportColumn<T>[],
+  filenamePrefix: string,
+  sheetName = 'Datos'
+): void {
+  exportMultiSheetXlsx([{ sheetName, rows, columns }], filenamePrefix);
 }
 
 export const RAW_VENTAS_EXPORT_COLUMNS: ExportColumn<VentaIntegradaRow>[] = [
@@ -187,3 +221,73 @@ export const QUALITY_AUDIT_WITH_COHERENCE_COLUMNS: ExportColumn<VentaIntegradaRo
     type: 'string',
   },
 ];
+
+export interface NuevoStatusExportRow {
+  recurso: string;
+  tipo: string;
+  ubicacion: string;
+  existe: boolean;
+  total_registros: number;
+  estado_detalle: string;
+}
+
+export const NUEVO_STATUS_EXPORT_COLUMNS: ExportColumn<NuevoStatusExportRow>[] = [
+  { header: 'recurso', accessor: (r) => r.recurso, type: 'string' },
+  { header: 'tipo', accessor: (r) => r.tipo, type: 'string' },
+  { header: 'ubicacion', accessor: (r) => r.ubicacion, type: 'string' },
+  { header: 'existe', accessor: (r) => r.existe, type: 'boolean' },
+  { header: 'total_registros', accessor: (r) => r.total_registros, type: 'integer' },
+  { header: 'estado_detalle', accessor: (r) => r.estado_detalle, type: 'string' },
+];
+
+export const NUEVO_SOURCE_BREAKDOWN_EXPORT_COLUMNS: ExportColumn<NuevoSourceBreakdownRow>[] = [
+  { header: 'origen_sistema', accessor: (r) => r.origenSistema, type: 'string' },
+  { header: 'registros', accessor: (r) => r.registros, type: 'integer' },
+  { header: 'pedidos_unicos', accessor: (r) => r.pedidosUnicos, type: 'integer' },
+  { header: 'unidades', accessor: (r) => r.unidades, type: 'number' },
+  { header: 'facturacion_neta', accessor: (r) => r.facturacionNeta, type: 'currency' },
+  { header: 'coste_total', accessor: (r) => r.costeTotal, type: 'currency' },
+  { header: 'margen_bruto', accessor: (r) => r.margenBruto, type: 'currency' },
+  { header: 'margen_porcentual', accessor: (r) => r.margenPorcentual, type: 'percent' },
+];
+
+export function buildSomosFrutaCatalogExportColumns(
+  rawColumns: string[]
+): ExportColumn<SomosFrutaCatalogProduct>[] {
+  const baseColumns: ExportColumn<SomosFrutaCatalogProduct>[] = [
+    { header: 'codigo', accessor: (r) => r.codigo, type: 'string' },
+    { header: 'nombre', accessor: (r) => r.nombre, type: 'string' },
+    { header: 'categoria', accessor: (r) => r.categoria, type: 'string' },
+    { header: 'formato', accessor: (r) => r.formato, type: 'string' },
+    { header: 'precio_base', accessor: (r) => r.precioBase, type: 'currency' },
+    { header: 'precio_oferta', accessor: (r) => r.precioOferta, type: 'currency' },
+    { header: 'tiene_oferta', accessor: (r) => r.tieneOferta, type: 'boolean' },
+    { header: 'oferta_texto', accessor: (r) => r.ofertaTexto, type: 'string' },
+    { header: 'precio_suscripcion_5', accessor: (r) => r.precioSuscripcion5, type: 'currency' },
+    { header: 'tiene_suscripcion_5', accessor: (r) => r.tieneSuscripcion5, type: 'boolean' },
+    { header: 'suscripcion_texto', accessor: (r) => r.suscripcionTexto, type: 'string' },
+    { header: 'disponibilidad', accessor: (r) => r.disponibilidad, type: 'string' },
+    { header: 'disponible', accessor: (r) => r.disponible, type: 'boolean' },
+    { header: 'observaciones_calidad', accessor: (r) => r.observacionesCalidad, type: 'string' },
+  ];
+
+  const baseHeaders = new Set(baseColumns.map((c) => c.header.toLowerCase()));
+  const extraColumns: ExportColumn<SomosFrutaCatalogProduct>[] = rawColumns.map((col) => ({
+    header: baseHeaders.has(col.toLowerCase()) ? `bq_${col}` : col,
+    accessor: (r) => r.rawRecord[col],
+    type: 'string',
+  }));
+
+  return [...baseColumns, ...extraColumns];
+}
+
+export function buildDynamicRecordExportColumns(
+  columns: string[]
+): ExportColumn<Record<string, string | number | boolean | null>>[] {
+  return columns.map((col) => ({
+    header: col,
+    accessor: (r) => r[col],
+    type: 'string',
+  }));
+}
+

@@ -56,12 +56,24 @@ import {
 } from './utils/forecasting';
 import {
   COHERENCE_AUDIT_EXPORT_COLUMNS,
-  exportToCsv,
-  exportToXlsx,
-  ExportColumn,
+  NUEVO_SOURCE_BREAKDOWN_EXPORT_COLUMNS,
+  NUEVO_STATUS_EXPORT_COLUMNS,
   QUALITY_AUDIT_WITH_COHERENCE_COLUMNS,
   RAW_VENTAS_EXPORT_COLUMNS,
+  ExportColumn,
+  ExportSheet,
+  NuevoStatusExportRow,
+  buildDynamicRecordExportColumns,
+  buildSomosFrutaCatalogExportColumns,
+  exportMultiSheetXlsx,
+  exportToCsv,
+  exportToXlsx,
 } from './utils/export';
+import {
+  AnalisisNuevoData,
+  SomosFrutaCatalogProduct,
+} from './types/analisisNuevo';
+import { fetchAnalisisNuevoData } from './services/analisisNuevo';
 import { formatBytes, formatInteger, formatTimestamp } from './utils/format';
 import { ConnectionScreen } from './components/ConnectionScreen';
 import { ConfigModal } from './components/ConfigModal';
@@ -76,6 +88,7 @@ import {
   OperationsQualityView,
   QualityExportScope,
 } from './components/views/OperationsQualityView';
+import { NuevoDatasetBlock } from './components/NuevoDatasetBlock';
 import { BiAssistantWidget } from './components/BiAssistantWidget';
 
 const CONFIG_STORAGE_KEY = 'conservas_andarax_bq_config_v1';
@@ -185,6 +198,9 @@ export default function App() {
   const [coherenceQuery, setCoherenceQuery] = useState<string>('');
   const [qualityExportScope, setQualityExportScope] =
     useState<QualityExportScope>('audit_with_coherence');
+  const [analisisNuevo, setAnalisisNuevo] = useState<AnalisisNuevoData | null>(null);
+  const [isLoadingNuevo, setIsLoadingNuevo] = useState<boolean>(false);
+  const [includeNuevoInExport, setIncludeNuevoInExport] = useState<boolean>(true);
 
   const updateConfig = useCallback((next: BigQueryConfig) => {
     setConfig(next);
@@ -198,14 +214,27 @@ export default function App() {
   const loadBigQueryData = useCallback(
     async (tokenToUse: string, cfg: BigQueryConfig) => {
       setIsLoadingData(true);
+      setIsLoadingNuevo(true);
       setLoadingProgress(0);
       setBqError(null);
       try {
-        const result = await fetchVentasIntegradas(tokenToUse, cfg, (count) => {
-          setLoadingProgress(count);
-        });
-        setRows(result.rows);
-        setQueryMeta(result.metadata);
+        const [mainOutcome, nuevoOutcome] = await Promise.allSettled([
+          fetchVentasIntegradas(tokenToUse, cfg, (count) => {
+            setLoadingProgress(count);
+          }),
+          fetchAnalisisNuevoData(tokenToUse, cfg),
+        ]);
+
+        if (nuevoOutcome.status === 'fulfilled') {
+          setAnalisisNuevo(nuevoOutcome.value);
+        }
+
+        if (mainOutcome.status === 'fulfilled') {
+          setRows(mainOutcome.value.rows);
+          setQueryMeta(mainOutcome.value.metadata);
+        } else {
+          throw mainOutcome.reason;
+        }
       } catch (err: unknown) {
         const typedErr = err as BigQueryErrorInfo;
         if (typedErr && typeof typedErr === 'object' && 'diagnosis' in typedErr) {
@@ -228,6 +257,7 @@ export default function App() {
         }
       } finally {
         setIsLoadingData(false);
+        setIsLoadingNuevo(false);
       }
     },
     []
@@ -276,6 +306,7 @@ export default function App() {
     setUser(null);
     setAccessToken(null);
     setRows([]);
+    setAnalisisNuevo(null);
     setQueryMeta(null);
     setBqError(null);
     setNeedsAuth(true);
@@ -469,6 +500,135 @@ export default function App() {
     };
   };
 
+  const buildAnalisisNuevoSheets = (
+    catalogOverride?: SomosFrutaCatalogProduct[]
+  ): ExportSheet[] => {
+    if (!analisisNuevo) return [];
+
+    const search = filters.search.trim().toLowerCase();
+    const catalogToExport =
+      catalogOverride ??
+      (search
+        ? analisisNuevo.catalogProducts.filter((p) =>
+            [
+              p.codigo,
+              p.nombre,
+              p.categoria,
+              p.formato,
+              p.disponibilidad,
+              p.observacionesCalidad,
+              ...Object.values(p.rawRecord).map((v) => (v === null ? '' : String(v))),
+            ]
+              .filter(Boolean)
+              .join(' ')
+              .toLowerCase()
+              .includes(search)
+          )
+        : analisisNuevo.catalogProducts);
+
+    const statusRows: NuevoStatusExportRow[] = [
+      analisisNuevo.catalogStatus,
+      analisisNuevo.factVentasStatus,
+      analisisNuevo.integradaConNuevoStatus,
+    ].map((st) => ({
+      recurso: `${analisisNuevo.projectId}.analisis_nuevo.${st.tableId}`,
+      tipo: st.tableType,
+      ubicacion: st.location ?? analisisNuevo.location,
+      existe: st.exists,
+      total_registros: st.totalRows,
+      estado_detalle: st.error
+        ? `${st.error.diagnosis} (${st.error.status}: ${st.error.message})`
+        : st.tableId === 'fact_ventas_somosfruta_nuevo' && st.totalRows === 0
+          ? '0 registros de venta cargados (sin datos inventados)'
+          : 'Disponible',
+    }));
+
+    const sheets: ExportSheet[] = [
+      {
+        sheetName: 'Estado_analisis_nuevo',
+        rows: statusRows,
+        columns: NUEVO_STATUS_EXPORT_COLUMNS,
+      },
+      {
+        sheetName: 'Catalogo_SomosFruta',
+        rows: catalogToExport,
+        columns: buildSomosFrutaCatalogExportColumns(analisisNuevo.catalogColumns),
+      },
+    ];
+
+    if (analisisNuevo.factVentasStatus.totalRows > 0 && analisisNuevo.factVentasRows.length > 0) {
+      sheets.push({
+        sheetName: 'FactVentas_SomosFruta',
+        rows: applyFilters(analisisNuevo.factVentasRows, filters),
+        columns: RAW_VENTAS_EXPORT_COLUMNS,
+      });
+    } else if (
+      analisisNuevo.factVentasStatus.totalRows > 0 &&
+      analisisNuevo.factVentasRawRows.length > 0
+    ) {
+      sheets.push({
+        sheetName: 'FactVentas_SomosFruta',
+        rows: analisisNuevo.factVentasRawRows,
+        columns: buildDynamicRecordExportColumns(analisisNuevo.factVentasStatus.columns),
+      });
+    } else {
+      sheets.push({
+        sheetName: 'FactVentas_SomosFruta',
+        rows: [
+          {
+            tabla: 'fact_ventas_somosfruta_nuevo',
+            total_registros: 0,
+            observacion: analisisNuevo.factVentasStatus.error
+              ? analisisNuevo.factVentasStatus.error.diagnosis
+              : '0 registros de venta cargados (sin datos inventados)',
+          },
+        ],
+        columns: [
+          { header: 'tabla', accessor: (r) => r.tabla, type: 'string' },
+          { header: 'total_registros', accessor: (r) => r.total_registros, type: 'integer' },
+          { header: 'observacion', accessor: (r) => r.observacion, type: 'string' },
+        ],
+      });
+    }
+
+    if (
+      analisisNuevo.integradaConNuevoUsesStandardSchema &&
+      analisisNuevo.integradaConNuevoRows.length > 0
+    ) {
+      sheets.push({
+        sheetName: 'Integrada_Con_Nuevo',
+        rows: applyFilters(analisisNuevo.integradaConNuevoRows, filters),
+        columns: RAW_VENTAS_EXPORT_COLUMNS,
+      });
+    } else if (analisisNuevo.integradaConNuevoRawBreakdown.length > 0) {
+      sheets.push({
+        sheetName: 'Integrada_Con_Nuevo',
+        rows: analisisNuevo.integradaConNuevoRawBreakdown,
+        columns: NUEVO_SOURCE_BREAKDOWN_EXPORT_COLUMNS,
+      });
+    } else {
+      sheets.push({
+        sheetName: 'Integrada_Con_Nuevo',
+        rows: [
+          {
+            vista: 'ventas_integradas_con_nuevo',
+            total_registros: analisisNuevo.integradaConNuevoStatus.totalRows,
+            observacion: analisisNuevo.integradaConNuevoStatus.error
+              ? analisisNuevo.integradaConNuevoStatus.error.diagnosis
+              : 'Sin filas disponibles bajo los filtros activos',
+          },
+        ],
+        columns: [
+          { header: 'vista', accessor: (r) => r.vista, type: 'string' },
+          { header: 'total_registros', accessor: (r) => r.total_registros, type: 'integer' },
+          { header: 'observacion', accessor: (r) => r.observacion, type: 'string' },
+        ],
+      });
+    }
+
+    return sheets;
+  };
+
   const handleExportCsv = () => {
     const exp = buildSectionExport();
     exportToCsv(exp.data, exp.columns, exp.filename);
@@ -476,16 +636,57 @@ export default function App() {
 
   const handleExportXlsx = () => {
     const exp = buildSectionExport();
-    exportToXlsx(exp.data, exp.columns, exp.filename, exp.sheetName);
+    const mainSheet: ExportSheet = {
+      sheetName: exp.sheetName,
+      rows: exp.data,
+      columns: exp.columns,
+    };
+    const extraSheets = includeNuevoInExport ? buildAnalisisNuevoSheets() : [];
+    exportMultiSheetXlsx([mainSheet, ...extraSheets], exp.filename);
   };
 
   const handleExportRawXlsx = () => {
-    exportToXlsx(
-      filteredRows,
-      RAW_VENTAS_EXPORT_COLUMNS,
-      'andarax_ventas_integradas_detalle',
-      'ventas_integradas'
+    const mainSheet: ExportSheet = {
+      sheetName: 'ventas_integradas',
+      rows: filteredRows,
+      columns: RAW_VENTAS_EXPORT_COLUMNS,
+    };
+    const extraSheets = includeNuevoInExport ? buildAnalisisNuevoSheets() : [];
+    exportMultiSheetXlsx(
+      [mainSheet, ...extraSheets],
+      'andarax_ventas_integradas_detalle'
     );
+  };
+
+  const handleExportCatalogCsv = (products: SomosFrutaCatalogProduct[]) => {
+    exportToCsv(
+      products,
+      buildSomosFrutaCatalogExportColumns(analisisNuevo?.catalogColumns ?? []),
+      'andarax_dim_catalogo_somosfruta_nuevo'
+    );
+  };
+
+  const handleExportIntegradaNuevoCsv = () => {
+    if (!analisisNuevo) return;
+    if (analisisNuevo.integradaConNuevoUsesStandardSchema) {
+      exportToCsv(
+        applyFilters(analisisNuevo.integradaConNuevoRows, filters),
+        RAW_VENTAS_EXPORT_COLUMNS,
+        'andarax_ventas_integradas_con_nuevo'
+      );
+      return;
+    }
+    exportToCsv(
+      analisisNuevo.integradaConNuevoRawBreakdown,
+      NUEVO_SOURCE_BREAKDOWN_EXPORT_COLUMNS,
+      'andarax_ventas_integradas_con_nuevo_fuentes'
+    );
+  };
+
+  const handleExportNuevoXlsx = (products: SomosFrutaCatalogProduct[]) => {
+    const sheets = buildAnalisisNuevoSheets(products);
+    if (sheets.length === 0) return;
+    exportMultiSheetXlsx(sheets, 'andarax_analisis_nuevo_somosfruta');
   };
 
   const handleExportCoherenceCsv = () => {
@@ -864,6 +1065,20 @@ export default function App() {
               )}
             </>
           )}
+
+          {/* Bloque dedicado analisis_nuevo - SomosFruta debajo del contenido principal de cada vista */}
+          <NuevoDatasetBlock
+            data={analisisNuevo}
+            isLoading={isLoadingNuevo || isLoadingData}
+            filters={filters}
+            activeSection={activeSection}
+            existingMetrics={metrics}
+            includeNuevoInExport={includeNuevoInExport}
+            onToggleIncludeNuevoInExport={setIncludeNuevoInExport}
+            onExportCatalogCsv={handleExportCatalogCsv}
+            onExportIntegradaNuevoCsv={handleExportIntegradaNuevoCsv}
+            onExportNuevoXlsx={handleExportNuevoXlsx}
+          />
         </main>
       </div>
 
