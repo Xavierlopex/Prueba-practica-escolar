@@ -1,0 +1,8 @@
+{
+  "name": "Conservas del Andarax · Business Intelligence",
+  "description": "Plataforma de Business Intelligence conectada en tiempo real a BigQuery (ventas_integradas) para el análisis ejecutivo, comercial, de producto y calidad de datos de Conservas del Andarax.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
